@@ -4,16 +4,18 @@ import struct
 import zlib
 from pathlib import Path
 from typing import List
-from qreader import QReader
 
-import cv2
-import qrcode
+import segno
 import typer
 
 app = typer.Typer(help="Encode and decode files to/from QR codes.")
 
-# Maximum payload per QR code chunk (bytes). Conservatively below theoretical limit.
-CHUNK_SIZE = 2200  # binary bytes per chunk before base64 encoding
+# Maximum payload per QR code chunk (bytes), before base64 expands it ~4/3.
+# Kept well under version-40 capacity: at level M this lands around version 32,
+# which a phone can still read off a screen. Raising it trades scannability for
+# fewer images, and 2200 at level L was already too dense to photograph.
+CHUNK_SIZE = 1200
+ERROR_LEVEL = "m"
 
 
 def _maybe_compress(data: bytes) -> tuple[bytes, bool]:
@@ -22,6 +24,32 @@ def _maybe_compress(data: bytes) -> tuple[bytes, bool]:
     if len(compressed) < len(data):
         return compressed, True
     return data, False
+
+
+def _read_qr(path: Path) -> bytes:
+    """Read the QR payload from an image, retrying with cleanups for photos."""
+    import cv2
+    from pyzbar.pyzbar import ZBarSymbol, decode as zbar_decode
+
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise typer.BadParameter(f"Could not read {path}")
+
+    # Screen photos carry moire and uneven lighting that zbar won't read raw;
+    # Otsu flattens both. Downscaling rescues shots where the modules smear.
+    attempts = (
+        lambda g: g,
+        lambda g: cv2.threshold(
+            cv2.GaussianBlur(g, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )[1],
+        lambda g: cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA),
+    )
+    for prep in attempts:
+        found = zbar_decode(prep(img), symbols=[ZBarSymbol.QRCODE])
+        if found:
+            return found[0].data
+
+    raise typer.BadParameter(f"No QR code found in {path}")
 
 
 def _display_qr_codes(paths: list[Path]) -> None:
@@ -89,12 +117,8 @@ def encode(
         chunk = payload[idx * CHUNK_SIZE : (idx + 1) * CHUNK_SIZE]
         header = struct.pack(">HH", idx, total_chunks)
         b64 = base64.b64encode(header + chunk).decode("ascii")
-        qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L)
-        qr.add_data(b64)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="black", back_color="white")
         img_path = output_dir / f"{file.stem}_{idx:04d}.png"
-        img.save(img_path)
+        segno.make(b64, error=ERROR_LEVEL).save(img_path, scale=10, border=4)
         typer.echo(f"Saved {img_path}")
         paths.append(img_path)
 
@@ -119,21 +143,17 @@ def decode(
     exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
     for p in images:
         if p.is_dir():
-            for ext in exts:
-                image_paths.extend(sorted(p.glob(f"*{ext}")))
+            image_paths.extend(
+                sorted(q for q in p.iterdir() if q.suffix.lower() in exts)
+            )
         else:
             image_paths.append(p)
 
-    qreader = QReader()
     if not image_paths:
         raise typer.BadParameter("No image files provided")
 
     for path in sorted(image_paths):
-        img = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
-        if img is None:
-            raise typer.BadParameter(f"Could not read {path}")
-        data = qreader.detect_and_decode(image=img)[0]
-        raw = base64.b64decode(data.encode("ascii"))
+        raw = base64.b64decode(_read_qr(path))
         idx, total = struct.unpack(">HH", raw[:4])
         chunk = raw[4:]
         chunks[idx] = chunk
